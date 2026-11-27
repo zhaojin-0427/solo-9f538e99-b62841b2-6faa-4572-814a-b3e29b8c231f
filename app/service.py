@@ -27,6 +27,14 @@ Writers use ``BEGIN IMMEDIATE`` so a whole read-validate-write cycle is
 serialised; an "open next end" racing a "correct measurement" therefore always
 observes one of the two possible orderings.
 
+Two sheets share this service, so the correction and open-next entries keep
+their writer lock window small: they read stones and measurements of the
+current end only, and probe the successor end for existence and its recorded
+hammer only.  The decision itself is still made from the data as committed at
+posting time (inside the same immediate transaction), so interleaved requests
+on one sheet resolve to exactly one serial order while the other sheet can
+keep registering stones, recording measurements and opening ends.
+
 The API layer maps :class:`Conflict` to HTTP 409 and :class:`NotFound` to 404.
 """
 
@@ -123,6 +131,15 @@ class MatchView:
 # ---------------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------------
+
+
+def _require_match(conn: sqlite3.Connection, match_id: int) -> None:
+    """Cheap existence check; unlike ``_load_match`` it touches no end data."""
+    found = conn.execute(
+        "SELECT 1 FROM matches WHERE id = ?", (match_id,)
+    ).fetchone()
+    if found is None:
+        raise NotFound(f"match {match_id} not found")
 
 
 def _end_row(conn: sqlite3.Connection, match_id: int, end_no: int) -> sqlite3.Row:
@@ -458,12 +475,19 @@ def replace_measurements(
     """Correct an end's measurements atomically.
 
     ``pairs`` is the complete corrected measurement set (``(closer, farther)``).
-    The replacement is rejected if it cycles or if the successor end is already
-    open and the corrected set no longer uniquely supports its hammer; in either
-    case nothing is written.
+    Only the current end's stones are read, and the successor end is probed
+    for existence and its recorded hammer only, so a judging sheet never holds
+    the writer lock over whole-match loads and the other sheet stays writable.
+
+    Everything is validated against the state committed at posting time (the
+    immediate transaction): the corrected set must reference the stones in the
+    house *then*, must not cycle, and — if end ``end_no + 1`` is already open —
+    must still uniquely imply its recorded hammer.  A valid correction is
+    applied; a rejected one writes nothing, so the stored measurements, scores,
+    totals and the recorded hammer stay untouched.
     """
     with write_tx(db_path) as conn:
-        _load_match(conn, match_id)
+        _require_match(conn, match_id)
         row = _end_row(conn, match_id, end_no)
         end_id = row["id"]
         ids, index, colors = _stone_index(conn, end_id)
@@ -508,19 +532,26 @@ def replace_measurements(
 
 
 def open_next_end(db_path: str, match_id: int, end_no: int) -> EndView:
-    """Open end ``end_no + 1`` once end ``end_no`` implies one hammer."""
+    """Open end ``end_no + 1`` once end ``end_no`` implies one hammer.
+
+    The hammer is decided from the current end's stones and measurements as
+    committed at posting time (inside the immediate transaction), so a racing
+    correction on the same sheet is serialised into exactly one of the two
+    possible orders.  Only the current end is read for the decision; the
+    successor end is probed for existence and its recorded hammer only.  Ends
+    are opened strictly in order, so a missing successor already means this is
+    the latest end — no whole-match scan is needed.
+    """
     with write_tx(db_path) as conn:
-        _load_match(conn, match_id)
+        _require_match(conn, match_id)
         row = _end_row(conn, match_id, end_no)
 
         following = conn.execute(
-            "SELECT id, match_id, end_no, hammer FROM ends "
-            "WHERE match_id = ? AND end_no = ?",
+            "SELECT hammer FROM ends WHERE match_id = ? AND end_no = ?",
             (match_id, end_no + 1),
         ).fetchone()
         if following is not None:
             raise Conflict(f"end {end_no + 1} is already open")
-        _require_last_end(conn, match_id, end_no)
 
         end = _load_end(conn, row)
         if len(end.next_hammers) != 1:

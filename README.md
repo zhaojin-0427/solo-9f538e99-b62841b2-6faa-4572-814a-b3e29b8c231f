@@ -58,9 +58,13 @@ python -m pytest -q
   replacement that cycles is rejected.  If end `n+1` has already been opened,
   the corrected set must still uniquely imply its hammer; otherwise the whole
   correction is refused and stored measurements, scores and totals are unchanged.
-- **Concurrency.** Every mutation runs inside `BEGIN IMMEDIATE`, so an "open
-  next end" racing a "correct measurement" resolves to exactly one of the two
-  serial orders; the committed state always matches one of them.
+- **Concurrency.** Two sheets share the service.  Corrections and open-next
+  read only the current end's stones and measurements and probe the successor
+  end for existence and its recorded hammer, so judging one sheet never holds
+  the writer lock over whole-match loads and the other sheet stays writable.
+  Every mutation runs inside `BEGIN IMMEDIATE`, so an "open next end" racing a
+  "correct measurement" resolves to exactly one of the two serial orders; the
+  committed state always matches one of them.
 
 ## Endpoints
 
